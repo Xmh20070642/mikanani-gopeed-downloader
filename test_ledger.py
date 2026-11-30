@@ -246,5 +246,209 @@ class RealDataRegressionTests(unittest.TestCase):
             self.assertFalse(ledger.is_downloaded(book, infohash, root))
 
 
+
+
+class CompletedFolderTests(unittest.TestCase):
+    """问题2：番剧移进「已完結/」后不能被判定为"没下载过"。"""
+
+    def test_file_found_after_moving_to_completed_folder(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            active = root / "某番"
+            active.mkdir()
+            filename = "[G] 某番 - 05.mp4"
+            (active / filename).write_bytes(b"x")
+
+            book = ledger.empty_ledger()
+            infohash = "f" * 40
+            ledger.record_download(
+                book, infohash=infohash, series="某番", folder="某番",
+                filename=filename, episode=5, title="",
+            )
+            ledger.invalidate_index()
+            self.assertTrue(ledger.is_downloaded(book, infohash, root))
+
+            # 用户把整部番移进「已完結/」
+            completed = root / "已完結"
+            completed.mkdir()
+            (active / filename).rename(completed / filename)
+            active.rmdir()
+
+            ledger.invalidate_index()
+            # 账本记的是老路径，但文件还在库里 → 必须仍然认为已下载
+            self.assertTrue(ledger.is_downloaded(book, infohash, root))
+
+    def test_really_deleted_is_detected(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            folder = root / "某番"
+            folder.mkdir()
+            filename = "[G] 某番 - 05.mp4"
+            (folder / filename).write_bytes(b"x")
+
+            book = ledger.empty_ledger()
+            infohash = "e" * 40
+            ledger.record_download(
+                book, infohash=infohash, series="某番", folder="某番",
+                filename=filename, episode=5, title="",
+            )
+            ledger.invalidate_index()
+            self.assertTrue(ledger.is_downloaded(book, infohash, root))
+
+            (folder / filename).unlink()
+            ledger.invalidate_index()
+            self.assertFalse(ledger.is_downloaded(book, infohash, root))
+
+
+
+
+class SubtitleVariantTests(unittest.TestCase):
+    """问题4：只下简体，跳过繁体。用真实标题做回归。"""
+
+    def setUp(self):
+        import mikan_gopeed
+        self.mod = mikan_gopeed
+
+    def test_real_traditional_titles_are_detected(self):
+        cases = [
+            "[ANi] 转生贵族凭鉴定技能扭转人生 第三季 - 34 [1080P][CHT][MP4]",
+            "【今晚月色真美】[青之箱 第二季][08][繁日内嵌]",
+            "[G] 某番 [CHT&JPN]",
+        ]
+        for title in cases:
+            with self.subTest(title):
+                self.assertTrue(self.mod.is_traditional_only(title))
+
+    def test_simplified_and_dual_are_kept(self):
+        # 「简繁内封」是双字幕，含简体，不能跳过
+        cases = [
+            "【今晚月色真美】[青之箱 第二季][08][简日内嵌]",
+            "[G] 某番 [简繁内嵌][1080P]",
+            "[G] 某番 [CHS&JPN]",
+            "[G] 某番 无语言标记",   # 没标记不误杀
+        ]
+        for title in cases:
+            with self.subTest(title):
+                self.assertFalse(self.mod.is_traditional_only(title))
+
+
+class QualityRankTests(unittest.TestCase):
+    """补下载时优先 1080p：实测 8K 资源会解析超时导致建任务失败。"""
+
+    def setUp(self):
+        import mikan_gopeed
+        self.mod = mikan_gopeed
+
+    def test_1080_preferred_over_8k(self):
+        self.assertGreater(
+            self.mod._quality_rank("[G] 某番 - 01 [1080P]"),
+            self.mod._quality_rank("[G] 某番 - 01 [8K_4320p]"),
+        )
+
+    def test_1080_preferred_over_4k(self):
+        self.assertGreater(
+            self.mod._quality_rank("[G] 某番 - 01 [1080P]"),
+            self.mod._quality_rank("[G] 某番 - 01 [2160p]"),
+        )
+
+
+class PartialEpisodeTests(unittest.TestCase):
+    """补下载不能重复排正在下载的集（实测转生贵族 1-5 集被重复排了任务）。"""
+
+    def setUp(self):
+        import mikan_gopeed
+        self.mod = mikan_gopeed
+
+    def test_detects_partial_episode(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = Path(tmp)
+            (folder / "[G] 某番 - 05.mp4.part").write_bytes(b"x")
+            self.assertTrue(self.mod.partial_episode(folder, 5))
+            self.assertFalse(self.mod.partial_episode(folder, 6))
+
+
+
+
+class SubtitleGroupPreferenceTests(unittest.TestCase):
+    """只下简体的正确做法：组内优选，不能跨组误杀。
+
+    真实场景：ANi 是台湾字幕组，只发繁体（某番页面里 10 条全是 CHT）。
+    如果无条件跳过繁体，这些番会永久漏下。
+    """
+
+    def setUp(self):
+        import mikan_gopeed
+        self.mod = mikan_gopeed
+
+    def test_traditional_only_group_is_kept(self):
+        """只发繁体的组必须保留。"""
+        candidates = [{"title": "[ANi] 某番 - 01 [1080P][CHT][MP4]"}]
+        kept = self.mod.prefer_simplified_within(candidates)
+        self.assertEqual(len(kept), 1)
+
+    def test_same_group_dual_release_keeps_simplified(self):
+        """同组同集既发简又发繁 → 只留简体。"""
+        candidates = [
+            {"title": "[某组] 某番 [01][简日内嵌]"},
+            {"title": "[某组] 某番 [01][繁日内嵌]"},
+        ]
+        kept = self.mod.prefer_simplified_within(candidates)
+        self.assertEqual(len(kept), 1)
+        self.assertIn("简日", kept[0]["title"])
+
+    def test_different_groups_both_kept(self):
+        """不同组各发一版 → 不做跨组取舍（那是选组的问题）。"""
+        candidates = [
+            {"title": "[A组] 某番 - 01 [CHS]"},
+            {"title": "[B组] 某番 - 01 [CHT]"},
+        ]
+        self.assertEqual(len(self.mod.prefer_simplified_within(candidates)), 2)
+
+    def test_unmarked_is_kept(self):
+        """无语言标记的一律保留（很多组不标，误杀代价更大）。"""
+        candidates = [{"title": "[天月搬运组] 某番 - 57 (NetFlix)"}]
+        self.assertEqual(len(self.mod.prefer_simplified_within(candidates)), 1)
+
+
+class SubtitleGroupNameTests(unittest.TestCase):
+    def setUp(self):
+        import mikan_gopeed
+        self.mod = mikan_gopeed
+
+    def test_extracts_group_from_square_brackets(self):
+        self.assertEqual(self.mod.subtitle_group("[ANi] 某番 - 01"), "ANi")
+
+    def test_extracts_group_from_fullwidth(self):
+        self.assertEqual(self.mod.subtitle_group("【今晚月色真美】[某番][01]"), "今晚月色真美")
+
+    def test_no_group_returns_empty(self):
+        self.assertEqual(self.mod.subtitle_group("没有括号的标题"), "")
+
+
+class BackfillSubscribedGroupTests(unittest.TestCase):
+    """补下载只取订阅组，避免把整部番的其它字幕组版本全下一遍。
+
+    真实数据：某番页面 76 条来自 6 个组，用户只订阅其中 1 个组（15 条）。
+    不过滤会多下 5 倍的量。
+    """
+
+    def setUp(self):
+        import mikan_gopeed
+        self.mod = mikan_gopeed
+
+    def test_filter_keeps_only_subscribed_group(self):
+        published = [
+            {"title": "[订阅组] 某番 - 01 [1080P]"},
+            {"title": "[别的组] 某番 - 01 [1080P]"},
+            {"title": "[订阅组] 某番 - 02 [1080P]"},
+            {"title": "[LoliHouse] 某番 - 02 [1080P]"},
+        ]
+        subscribed = {"订阅组"}
+        mine = [e for e in published
+                if self.mod.subtitle_group(e["title"]) in subscribed]
+        self.assertEqual(len(mine), 2)
+        self.assertTrue(all("订阅组" in e["title"] for e in mine))
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

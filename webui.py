@@ -59,6 +59,7 @@ def service_paths(config):
         "state": Path(_p("state_path", "state.json")),
         "icon_source": Path(_p("webui_icon", "icon.png")),
         "scan": Path(_p("scan_path", "last_scan.json")),
+        "ledger": Path(_p("ledger_path", "ledger.json")),
     }
 
 
@@ -242,6 +243,27 @@ def collect_status(config):
     except Exception as exc:
         record = {"ok": False, "error": str(exc)}
 
+    # 待确认的下载：账本里标记了 needs_review 的条目
+    # （集数解析不出来、或迁移时没对上记录文档）。
+    # 这些不影响判重，但值得让人看一眼，避免归档位置不对没人发现。
+    needs_review: list[dict] = []
+    try:
+        book = service.ledger_mod.load_ledger(paths["ledger"])
+        for entry in book.get("downloads", {}).values():
+            if not entry.get("needs_review"):
+                continue
+            filename = entry.get("filename") or ""
+            if not filename:
+                continue
+            needs_review.append({
+                "series": entry.get("series") or "",
+                "episode": entry.get("episode"),
+                "filename": filename,
+                "folder": entry.get("folder") or "",
+            })
+    except Exception:
+        pass
+
     return {
         "version": service.__version__,
         "gopeed": gopeed,
@@ -249,6 +271,8 @@ def collect_status(config):
         "record": record,
         "seen": len(state.get("seen", {})),
         "pending": len(pending),
+        "needs_review": needs_review[:20],
+        "needs_review_total": len(needs_review),
         "last_cycle": {
             "log_time": log_mtime,
             "summary": cycle["summary"],
@@ -441,6 +465,10 @@ footer{max-width:980px;margin:48px auto 0;padding:0 22px 32px;
     <div id="records"></div>
     <div class="sub" style="margin:18px 0 10px;font-size:13px">RSS 条目状态（未下载的点右侧按钮）</div>
     <div id="scanBox"></div>
+    <div class="sub" style="margin:18px 0 10px;font-size:13px">
+      待确认的旧记录（集数未知，不影响判重；仅供核对归档位置）
+    </div>
+    <div id="reviewBox"></div>
   </section>
   <section>
     <h2>手动刷新</h2>
@@ -528,6 +556,29 @@ async function loadStatus() {
   }
 }
 
+// 待确认的旧记录：迁移时没对上记录文档，集数未知。
+// 只展示供核对，不影响判重（判重靠指纹，不靠集数）。
+async function loadReview() {
+  try {
+    const d = await api("/api/status");
+    const items = d.needs_review || [];
+    const total = d.needs_review_total || 0;
+    if (!items.length) { $("reviewBox").innerHTML = ""; return; }
+    const rows = items.map(it => {
+      const name = (it.episode != null ? (it.series || "") + " 第 " + it.episode + " 集" : (it.series || ""));
+      return '<div class="row" title="' + esc(it.folder) + '">' +
+        '<div class="rowmain"><div class="rowtitle">' + esc(name) +
+        ' <span class="rowstatus">· ' + esc(it.filename) + '</span></div></div></div>';
+    }).join("");
+    const more = total > items.length
+      ? '<div class="sub" style="padding:8px 14px">还有 ' + (total - items.length) + ' 条未显示</div>'
+      : "";
+    $("reviewBox").innerHTML = '<div class="listcard">' + rows + more + '</div>';
+  } catch (e) {
+    $("reviewBox").innerHTML = "";
+  }
+}
+
 async function loadRecords() {
   try {
     const list = await api("/api/records");
@@ -565,6 +616,8 @@ const REASON_TEXT = {
   create_error: "创建下载任务失败",
   dry_run: "试运行，未真正下载",
   created: "已创建下载任务",
+  trad_skipped: "繁体版本，按设置跳过（只下简体）",
+  backfill: "补下载：订阅前已播出的集数",
 };
 
 async function loadScan() {
@@ -630,10 +683,11 @@ async function doRefresh() {
 }
 
 setInterval(loadStatus, 5000);
-setInterval(async () => { await loadRecords(); await loadScan(); }, 30000);
+setInterval(async () => { await loadRecords(); await loadScan(); await loadReview(); }, 30000);
 loadStatus();
 loadRecords();
 loadScan();
+loadReview();
 </script>
 </body>
 </html>

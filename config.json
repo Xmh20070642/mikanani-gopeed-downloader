@@ -31,5 +31,7 @@
   },
   "use_ledger": false,
   "ledger_path": "~/Library/Application Support/mikan-gopeed/ledger.json",
-  "log_path": "~/Library/Logs/mikan-gopeed.log"
+  "log_path": "~/Library/Logs/mikan-gopeed.log",
+  "prefer_simplified": true,
+  "backfill_missed": true
 }

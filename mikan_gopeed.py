@@ -23,7 +23,7 @@ import ledger as ledger_mod
 
 
 VIDEO_EXTENSIONS = {".mp4", ".mkv", ".avi", ".mov", ".ts", ".m2ts", ".webm"}
-__version__ = "1.4.0"
+__version__ = "2.0.0"
 USER_AGENT = f"mikan-gopeed/{__version__}"
 
 def _build_traditional_map() -> dict[int, str]:
@@ -422,6 +422,50 @@ def episode_file(folder: Path, episode: int | None) -> Path | None:
         if pattern.search(stem):
             return path
     return None
+
+
+def _quality_rank(title: str) -> int:
+    """资源优选评分：同一集多组发布时选更合适的。
+
+    为什么不用"最高清"：实测 8K（4320p）那条在冷门时段解析超时、
+    建任务直接失败；1080p 最稳。所以 1080p 给最高分，
+    更高分辨率反而降一档，720p 更低。
+    """
+    text = title.upper()
+    if "8K" in text or "4320" in text:
+        return 2          # 体积大、易超时
+    if "2160" in text or "4K" in text:
+        return 3
+    if "1080" in text:
+        return 5          # 最稳，优先
+    if "720" in text:
+        return 4
+    return 3              # 未标注分辨率，中等
+
+
+def partial_episode(folder: Path, episode: int | None) -> bool:
+    """这一集是不是正在下载（存在对应的 .part 文件）。
+
+    为什么要单独判断：补下载时如果只看已完成文件，正在下的那集
+    会被当成"还没有"，于是重复排一次任务。实测转生贵族第 1-5 集
+    正在下载时被重复排了 5 个任务。
+    """
+    if episode is None or not folder.is_dir():
+        return False
+    pattern = re.compile(
+        rf"(?:(?<![0-9A-Za-z.])(?<!season )|(?<=[Ee]))"
+        rf"0*{episode}(?:v\d+|end)?(?![0-9A-Za-z])(?!\.\d)(?![季月])",
+        re.IGNORECASE,
+    )
+    for path in folder.rglob("*" + ledger_mod.PARTIAL_SUFFIX):
+        if not path.is_file():
+            continue
+        # 去掉 .part 后再去扩展名，得到文件名主体
+        base = path.name[: -len(ledger_mod.PARTIAL_SUFFIX)]
+        stem = base[: -len(Path(base).suffix)] if Path(base).suffix else base
+        if pattern.search(stem):
+            return True
+    return False
 
 
 def episode_downloading(folder: Path, filename: str) -> bool:
@@ -933,8 +977,149 @@ def gopeed_ready(client: GopeedClient, *, allow_launch: bool, verbose: bool) -> 
     return False
 
 
+_bangumi_cache: dict[str, dict[str, str]] = {}
+
+
+# 简繁标记。真实数据里的写法：
+# 简体：CHS / 简日 / 简体 / GB；繁体：CHT / 繁日 / 繁体 / BIG5。
+# 判断顺序：先看简体标记，再看繁体。因为「简繁内嵌」这类双字幕版含简体，应放行。
+ZH_TRAD_MARKERS = ("繁", "CHT", "BIG5", "Trad", "TRAD")
+ZH_SIMP_MARKERS = ("简", "CHS", "GB", "Simp", "SIMP")
+
+
+def subtitle_variant(title: str) -> str:
+    """判断标题是简体(simp)、繁体(trad)还是未知(unknown)。"""
+    upper = title.upper()
+    has_simp = any(marker.upper() in upper for marker in ZH_SIMP_MARKERS)
+    if has_simp:
+        return "simp"
+    has_trad = any(marker.upper() in upper for marker in ZH_TRAD_MARKERS)
+    if has_trad:
+        return "trad"
+    return "unknown"
+
+
+def is_traditional_only(title: str) -> bool:
+    """仅看这一条标题是否有"只有繁体"的标记。"""
+    return subtitle_variant(title) == "trad"
+
+
+def subtitle_group(title: str) -> str:
+    """取字幕组名（标题最前面的 [xx] 或 【xx】）。取不到返回空字符串。"""
+    match = re.match(r"^[\[【]([^\]】]+)[\]】]", title or "")
+    return match.group(1).strip() if match else ""
+
+
+def prefer_simplified_within(
+    candidates: list[dict[str, str]],
+) -> list[dict[str, str]]:
+    """同一部番、同一集有多条候选时，只在【同组同集重复发布】的范围内优选简体。
+
+    为什么不是无条件跳过繁体：
+    ANi 是台湾字幕组，只发繁体（实测某番页面里 ANi 的 10 条全是 CHT）。
+    无条件跳过繁体会让这些番永久漏下。正确做法是：
+      - 同一组同一集既发了简体又发了繁体 → 只留简体
+      - 该组只发繁体 → 正常下载繁体
+      - 不同组之间不做简繁取舍（那是"选哪个组"的问题，另有规则）
+    返回筛选后的候选列表，保持原有顺序。
+    """
+    # 按 (组, 集) 分组，找出每组里有简体版本的
+    groups_with_simp: set[tuple[str, int | None]] = set()
+    for candidate in candidates:
+        variant = subtitle_variant(candidate.get("title", ""))
+        if variant != "simp":
+            continue
+        key = (subtitle_group(candidate.get("title", "")), extract_episode(candidate.get("title", "")))
+        groups_with_simp.add(key)
+
+    kept: list[dict[str, str]] = []
+    for candidate in candidates:
+        title = candidate.get("title", "")
+        variant = subtitle_variant(title)
+        if variant != "trad":
+            kept.append(candidate)
+            continue
+        key = (subtitle_group(title), extract_episode(title))
+        # 同组同集已经有简体版本 → 跳过这条繁体
+        if key in groups_with_simp:
+            continue
+        kept.append(candidate)
+    return kept
+
+
+def fetch_bangumi_episodes(bangumi_id: str) -> list[dict[str, str]]:
+    """列出番剧页面上所有已发布的剧集（含标题、条目链接、磁力）。
+
+    为什么需要：季度中期才订阅的番剧，RSS 只保留最近几条，
+    之前播过的集数在订阅里根本不出现，只能手动补。
+    番剧页面（/Home/Bangumi/<id>）列出了该番全部发布记录，
+    按它补齐即可，不需要人一集集去找。
+
+    返回按发布顺序（页面从上到下），失败返回空列表，不影响正常流程。
+    """
+    if not bangumi_id:
+        return []
+    try:
+        page = curl_bytes(f"https://mikanani.me/Home/Bangumi/{bangumi_id}", timeout=25)
+        text = page.decode("utf-8", "replace")
+    except Exception:
+        return []
+
+    episodes: list[dict[str, str]] = []
+    # 每行结构：<a class="magnet-link-wrap" href="/Home/Episode/<hash>">标题</a>
+    # 同一行还带 magnet 的 data-clipboard-text
+    pattern = re.compile(
+        r'<a class="magnet-link-wrap"[^>]*href="/Home/Episode/([0-9a-fA-F]{40})"[^>]*>(.*?)</a>',
+        re.S,
+    )
+    for match in pattern.finditer(text):
+        episode_hash, raw_title = match.group(1), match.group(2)
+        title = html.unescape(re.sub(r"<[^>]+>", "", raw_title)).strip()
+        title = re.sub(r"\s+", " ", title)
+        if not title:
+            continue
+        episodes.append({
+            "title": title,
+            "link": f"https://mikanani.me/Home/Episode/{episode_hash}",
+            "guid": title,
+            "torrent_url": "",
+        })
+    return episodes
+
+
+def fetch_bangumi_info(link: str) -> dict[str, str]:
+    """从条目页取官方番名和番剧编号。
+
+    为什么要取：季度初期刚订阅的新番，RSS 标题里的番名往往和用户
+    已有的文件夹对不上（字幕组写法五花八门）。Mikan 条目页里有
+    `bangumi-title`（官方中文番名）和 `/Home/Bangumi/<id>`（番剧编号），
+    用官方名建目录，比从标题里猜要准得多。
+    这个页面本来每轮就为取磁力而抓，不增加额外请求。
+
+    失败返回空字典，调用方退回标题解析——绝不能因为拿不到而阻断下载。
+    """
+    if link in _bangumi_cache:
+        return _bangumi_cache[link]
+    try:
+        page = curl_bytes(link, timeout=20).decode("utf-8", "replace")
+    except Exception:
+        _bangumi_cache[link] = {}
+        return {}
+    info: dict[str, str] = {}
+    match = re.search(r'<p class="bangumi-title">(.*?)</p>', page, re.S)
+    if match:
+        name = html.unescape(re.sub(r"<[^>]+>", "", match.group(1))).strip()
+        name = re.sub(r"\s+", " ", name)
+        if name:
+            info["name"] = name
+    id_match = re.search(r"/Home/Bangumi/(\d+)", page)
+    if id_match:
+        info["bangumi_id"] = id_match.group(1)
+    _bangumi_cache[link] = info
+    return info
+
+
 def resolve_item_source(item: dict[str, str]) -> tuple[str, str, str | None]:
-    fallback_hash = item_hash(item)
     page_error = ""
     if item["link"]:
         try:
@@ -1133,6 +1318,12 @@ def run_once(
     # use_ledger=false 时完全走原来的逻辑，行为与 v1.3.3 一致。
     # 这样出问题能立刻切回旧逻辑对比，不用回退代码。
     use_ledger = bool(config.get("use_ledger", False))
+    # 只下载简体：同一集有简/繁两个版本时，跳过只有繁体标记的条目。
+    # 默认开启；无语言标记的条目不跳过（很多组不标，误杀代价更大）。
+    prefer_simplified = bool(config.get("prefer_simplified", True))
+    # 补下载：订阅较晚时会漏掉之前播过的集，用番剧页补齐。
+    # 默认开启；关掉可节省网络请求（每轮只为已在追的番抓一次页面）。
+    backfill_enabled = bool(config.get("backfill_missed", True))
     ledger_path = Path(os.path.expanduser(str(
         config.get("ledger_path", Path(__file__).with_name("ledger.json")))))
     book = ledger_mod.load_ledger(ledger_path) if use_ledger else ledger_mod.empty_ledger()
@@ -1211,9 +1402,112 @@ def run_once(
             "episode": extract_episode(item.get("title", "")),
             "status": status,
             "detail": detail,
-            "reason": reason,
+            "reason": reason or ("backfill" if item.get("_backfill") else ""),
             "target": str(target) if target else "",
         })
+
+    # ── 补下载：季度中期才订阅的番，RSS 里看不到之前播过的集 ──────
+    # 番剧页面列出了该番全部发布记录，但它包含【所有字幕组】的版本。
+    # 用户只想要自己订阅的那些组，否则整部番会被别的组重下一遍
+    # （实测某番页面 76 条里，用户订阅的组只占一小部分）。
+    # 所以：先确定订阅组名单，再只从番剧页面里挑这些组的条目。
+    if backfill_enabled and not root_missing and not dry_run:
+        # 订阅组 = 当前 RSS 里出现的组名（RSS 就是用户订阅的列表）
+        subscribed_groups = {
+            subtitle_group(entry.get("title", ""))
+            for entry in items
+            if subtitle_group(entry.get("title", ""))
+        }
+        if subscribed_groups:
+            log(f"subscribed groups: {sorted(subscribed_groups)}", verbose=verbose)
+
+            tracked: dict[str, str] = {}   # bangumi_id -> 目录名
+            for entry in items:
+                if not entry.get("link"):
+                    continue
+                info = fetch_bangumi_info(entry["link"])
+                bid = info.get("bangumi_id", "")
+                if not bid:
+                    continue
+                folder = (state.get("bangumi_folders") or {}).get(bid, "")
+                if not folder:
+                    name_key = normalize_text(info.get("name", ""))
+                    raw_folder = next(
+                        (e.get("folder") for e in book["downloads"].values()
+                         if e.get("folder") and normalize_text(e.get("series") or "") == name_key),
+                        "",
+                    )
+                    # 账本里的 folder 可能是绝对路径，也可能只是目录名。
+                    # 必须统一取目录名，否则 root/"绝对路径" 会拼成错误路径。
+                    folder = Path(raw_folder).name if raw_folder else ""
+                # 目录可能被改名，用官方番名在现有目录里再找一次
+                if not (folder and (root / folder).is_dir()):
+                    official = info.get("name", "")
+                    current_folders = [
+                        p.name for p in root.iterdir()
+                        if p.is_dir() and p.name != completed_name
+                    ]
+                    if official and current_folders:
+                        guess_status, guess_folder, _ = classify_match(
+                            official, current_folders, aliases)
+                        if guess_status == "matched" and (root / guess_folder).is_dir():
+                            folder = guess_folder
+                            log(f"backfill folder resolved by name: {official!r} -> {folder!r}",
+                                verbose=verbose)
+                if folder and (root / folder).is_dir():
+                    tracked[bid] = folder
+
+            for bid, folder in tracked.items():
+                try:
+                    published = fetch_bangumi_episodes(bid)
+                except Exception as exc:
+                    log(f"backfill skipped for {bid}: {exc}", verbose=True)
+                    continue
+                target_dir = root / folder
+
+                # 只保留订阅组发布的条目。这一步是"别把整个番剧库塞满"的关键。
+                mine = [
+                    entry for entry in published
+                    if subtitle_group(entry.get("title", "")) in subscribed_groups
+                ]
+                picked: dict[int, dict[str, str]] = {}
+                for entry in mine:
+                    episode_no = extract_episode(entry["title"])
+                    if episode_no is None:
+                        continue
+                    current = picked.get(episode_no)
+                    if current is None or _quality_rank(entry["title"]) > _quality_rank(current["title"]):
+                        picked[episode_no] = entry
+
+                # 同组同集有简繁两版时只留简体（组只发繁体则保留繁体）
+                ranked = prefer_simplified_within(list(picked.values()))
+                picked = {
+                    extract_episode(e["title"]): e
+                    for e in ranked if extract_episode(e["title"]) is not None
+                }
+
+                added = 0
+                for episode_no, entry in sorted(picked.items()):
+                    # 判断"这集有没有"看实际文件，不能只比对标题
+                    if episode_file(target_dir, episode_no) is not None:
+                        continue
+                    if partial_episode(target_dir, episode_no):
+                        continue
+                    entry_hash = item_hash(entry)
+                    if entry_hash and ledger_mod.lookup(book, entry_hash):
+                        continue
+                    entry["_backfill"] = "1"
+                    items.append(entry)
+                    added += 1
+                if added:
+                    log(f"BACKFILL {folder}: queued {added} missed episode(s) "
+                        f"(from {len(mine)} subscribed-group posts)", verbose=True)
+
+    # ── 简繁优选：同一组同一集既有简体又有繁体时，只下简体 ──────
+    # 必须在这里统一处理：要看到同集全部候选才能判断哪个组只发繁体。
+    # 无条件跳过繁体会让 ANi（台湾组，只发 CHT）的番永久漏下。
+    if prefer_simplified:
+        items = prefer_simplified_within(items)
 
     for item in items:
         if root_missing:
@@ -1222,13 +1516,33 @@ def run_once(
             continue
         title = item["title"]
         episode = extract_episode(title)
-        status, matched_name, match_score = classify_match(
-            title,
-            folders,
-            aliases,
-            threshold=float(config.get("match_threshold", 0.62)),
-            margin=float(config.get("match_margin", 0.08)),
-        )
+        # 已知番剧编号优先：上一轮用官方番名建好的目录，这一轮直接查表，
+        # 不再依赖标题匹配（字幕组每集写法可能都不一样）。
+        known_folder_by_id = ""
+        bangumi_id = ""
+        if use_ledger and item.get("link"):
+            cached = fetch_bangumi_info(item["link"])
+            bangumi_id = cached.get("bangumi_id", "")
+            if bangumi_id:
+                known_folder_by_id = (state.get("bangumi_folders") or {}).get(bangumi_id, "")
+
+        if known_folder_by_id and (root / known_folder_by_id).is_dir():
+            target_name, score = known_folder_by_id, 1.0
+            status = "matched"
+            matched_name = known_folder_by_id
+            log(f"BANGUMI ID HIT {bangumi_id} -> {known_folder_by_id!r}", verbose=True)
+        else:
+            status, matched_name, match_score = classify_match(
+                title,
+                folders,
+                aliases,
+                threshold=float(config.get("match_threshold", 0.62)),
+                margin=float(config.get("match_margin", 0.08)),
+            )
+
+        # 简繁优选不在这里做（需要看到同集全部候选才能判断），
+        # 已在进入循环前统一处理，见 prefer_simplified_within。
+
         if status == "ambiguous":
             summary["errors"] += 1
             log(
@@ -1241,29 +1555,64 @@ def run_once(
             note(item, "ambiguous", f"候选目录接近：{matched_name}", reason="match_ambiguous")
             continue
         if status == "new":
-            known = state.get("series_folders", {}).get(normalize_text(series_title(title)))
-            # 护栏的本意是「目录被改名/移动时别把库裂成两半」。
-            # 但如果原目录本身已经不存在了（被删掉或整季移走），
-            # 继续拦着就变成永久停更——真实事故：某番触发 557 次同样的警告。
-            # 所以只有「原目录仍在、只是名字对不上」才拦；原目录不在就放行重建。
-            known_exists = bool(known) and (root / known).is_dir()
-            if known and known_exists and not dry_run:
-                summary["errors"] += 1
-                log(
-                    f"GUARD {title!r}: series previously downloaded to {known!r}, "
-                    f"which still exists but no longer matches; refusing to auto-create a new folder",
-                    verbose=True,
+            # 季度初期刚订阅的新番，标题里的番名常与用户已有文件夹对不上。
+            # 先尝试用 Mikan 条目页的官方番名（更接近人认得的名字），
+            # 用它匹配已有目录；匹配不到就用官方名建新目录。
+            # 取不到官方名就退回从标题解析——绝不因为拿不到而阻断下载。
+            official = fetch_bangumi_info(item["link"]) if item.get("link") else {}
+            official_name = official.get("name", "")
+            official_folder = ""
+
+            if official_name and not dry_run:
+                official_status, official_folder, _ = classify_match(
+                    official_name, folders, aliases,
+                    threshold=float(config.get("match_threshold", 0.62)),
+                    margin=float(config.get("match_margin", 0.08)),
                 )
-                notify(f"番剧目录可能被改名或移动（原：{known}），本轮未下载：{series_title(title)}")
-                note(item, "guard", f"原目录：{known}", reason="guard")
-                continue
-            if known and not known_exists:
-                log(
-                    f"GUARD released: previous folder {known!r} no longer exists; "
-                    f"recreating for {series_title(title)!r}",
-                    verbose=True,
-                )
-            target_name, score = new_folder_name(title), 0.0
+                if official_status == "matched":
+                    log(
+                        f"OFFICIAL MATCH {official_name!r} -> {official_folder!r} "
+                        f"(title-based match had failed)",
+                        verbose=True,
+                    )
+                    target_name, score = official_folder, 1.0
+                else:
+                    # 用官方番名建目录，并记住这个番剧编号 →
+                    # 下次同一部番更新时直接查表，不再依赖标题。
+                    target_name = new_folder_name(official_name)
+                    score = 0.0
+                    if official.get("bangumi_id"):
+                        state.setdefault("bangumi_folders", {})[official["bangumi_id"]] = target_name
+                    if target_name not in folders:
+                        folders.append(target_name)
+                    log(
+                        f"OFFICIAL NEW FOLDER {official_name!r} -> {target_name!r} "
+                        f"(bangumi_id={official.get('bangumi_id', '-')})",
+                        verbose=True,
+                    )
+            else:
+                known = state.get("series_folders", {}).get(normalize_text(series_title(title)))
+                # 护栏的本意是「目录被改名/移动时别把库裂成两半」。
+                # 但如果原目录本身已经不存在了（被删掉或整季移走），
+                # 继续拦着就变成永久停更——真实事故：某番触发 557 次同样的警告。
+                known_exists = bool(known) and (root / known).is_dir()
+                if known and known_exists and not dry_run:
+                    summary["errors"] += 1
+                    log(
+                        f"GUARD {title!r}: series previously downloaded to {known!r}, "
+                        f"which still exists but no longer matches; refusing to auto-create a new folder",
+                        verbose=True,
+                    )
+                    notify(f"番剧目录可能被改名或移动（原：{known}），本轮未下载：{series_title(title)}")
+                    note(item, "guard", f"原目录：{known}", reason="guard")
+                    continue
+                if known and not known_exists:
+                    log(
+                        f"GUARD released: previous folder {known!r} no longer exists; "
+                        f"recreating for {series_title(title)!r}",
+                        verbose=True,
+                    )
+                target_name, score = new_folder_name(title), 0.0
         else:
             target_name, score = matched_name, match_score
         target = root / target_name

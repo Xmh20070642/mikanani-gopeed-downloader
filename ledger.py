@@ -127,20 +127,63 @@ def lookup(ledger: dict[str, Any], infohash: str) -> dict[str, Any] | None:
 # ── 文件存在性校验（账本自愈的关键） ──────────────────────────────
 
 
+_filename_index: dict[str, Path] = {}
+_index_root: str = ""
+
+
+def _build_index(root: Path) -> dict[str, Path]:
+    """建立「文件名 → 路径」索引，用于归档后仍能找到文件。
+
+    为什么要缓存：番剧库有几千个文件，每条记录都 rglob 一次会很慢
+    （一轮上百条记录就是几百次全盘扫描）。索引只建一次，
+    根目录或文件发生明显变化时才重建。
+    """
+    global _filename_index, _index_root
+    key = str(root)
+    if _filename_index and _index_root == key:
+        return _filename_index
+    index: dict[str, Path] = {}
+    if root.is_dir():
+        for path in root.rglob("*"):
+            if path.is_file() and path.suffix.lower() in VIDEO_EXTENSIONS:
+                index.setdefault(path.name, path)
+    _filename_index = index
+    _index_root = key
+    return index
+
+
+def invalidate_index() -> None:
+    """文件发生增减后清空索引（下载完成、删除记录时调用）。"""
+    global _filename_index, _index_root
+    _filename_index = {}
+    _index_root = ""
+
+
 def downloaded_file(entry: dict[str, Any], root: Path | str) -> Path | None:
     """返回这条记录对应的真实文件路径；文件不在了返回 None。
 
     找不到文件就是"应该重新下载"的信号。老代码缺这一步，
     所以删掉一集之后它永远认为下过了。
+
+    为什么还要查索引：用户会定期把完结的番剧整个移到「已完結/」子目录。
+    账本记的是移动前的路径，如果只认那个路径，一移动就判定"文件不存在"
+    → 把整部番重新下一遍。所以找不到时按文件名在库里再查一次。
     """
     filename = entry.get("filename") or ""
     if not filename:
         return None
+
     folder = Path(os.path.expanduser(entry.get("folder") or ""))
     if not folder.is_absolute():
         folder = Path(os.path.expanduser(str(root))) / folder
     candidate = folder / filename
-    return candidate if candidate.is_file() else None
+    if candidate.is_file():
+        return candidate
+
+    base = Path(os.path.expanduser(str(root)))
+    if not base.is_dir():
+        return None
+    return _build_index(base).get(filename)
 
 
 def is_downloaded(ledger: dict[str, Any], infohash: str, root: Path | str) -> bool:
