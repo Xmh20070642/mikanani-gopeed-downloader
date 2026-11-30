@@ -19,41 +19,30 @@ import xml.etree.ElementTree as ET
 from pathlib import Path
 from typing import Any, Iterable
 
+import ledger as ledger_mod
+
 
 VIDEO_EXTENSIONS = {".mp4", ".mkv", ".avi", ".mov", ".ts", ".m2ts", ".webm"}
-__version__ = "1.3.3"
+__version__ = "1.4.0"
 USER_AGENT = f"mikan-gopeed/{__version__}"
 
-TRADITIONAL_MAP = str.maketrans(
-    {
-        "藍": "蓝",
-        "與": "与",
-        "於": "于",
-        "轉": "转",
-        "萊": "莱",
-        "複": "复",
-        "製": "制",
-        "會": "会",
-        "戀": "恋",
-        "愛": "爱",
-        "談": "谈",
-        "龍": "龙",
-        "廬": "庐",
-        "彎": "弯",
-        "對": "对",
-        "個": "个",
-        "這": "这",
-        "檔": "档",
-        "兒": "儿",
-        "貓": "猫",
-        "為": "为",
-        "無": "无",
-        "視": "视",
-        "開": "开",
-        "發": "发",
-        "歲": "岁",
-    }
-)
+def _build_traditional_map() -> dict[int, str]:
+    """繁→简转换表。用 OpenCC 的 TSCharacters 数据（data/TSCharacters.txt），
+    不再手写几十个字。
+
+    为什么必须用完整表：老版本只映射了 30 个字，
+    「轉生貴族憑鑑定技能扭轉人生」转换后还剩「轉生貴族憑鑑定技能扭转人生」——
+    貴、憑、鑑 都没转，繁体标题因此认不出已有目录，会被当成新番。
+    数据是纯文本、Apache-2.0，不引入任何第三方库。
+    """
+    table = ledger_mod.load_traditional_map()
+    if not table:
+        return {}
+    # str.translate 需要「码点 → 字符串」的映射
+    return {ord(char): replacement for char, replacement in table.items()}
+
+
+TRADITIONAL_MAP: dict[int, str] = _build_traditional_map()
 
 CN_NUM = {
     "零": 0,
@@ -87,9 +76,55 @@ CN_SEASON = {
 }
 
 
+_log_path: Path | None = None
+_LOG_MAX_BYTES = 10 * 1024 * 1024
+_LOG_KEEP = 3
+
+
+def configure_log(path: Path | None) -> None:
+    """设置日志文件。写文件时自带时间戳并按大小轮转。
+
+    为什么要自己写日志而不靠 launchd 重定向：
+    plist 的 StandardOutPath 只会无限追加，实测已经涨到 13.8MB / 65528 行，
+    而且每行没有时间，出问题无法定位是哪一轮、什么时候。
+    """
+    global _log_path
+    _log_path = Path(path) if path else None
+
+
+def _rotate_log(path: Path) -> None:
+    """超过上限就轮转：.log → .log.1 → .log.2 …，最多保留 _LOG_KEEP 份。"""
+    try:
+        if not path.exists() or path.stat().st_size < _LOG_MAX_BYTES:
+            return
+        for index in range(_LOG_KEEP - 1, 0, -1):
+            older = path.with_suffix(path.suffix + f".{index}")
+            newer = path.with_suffix(path.suffix + f".{index + 1}")
+            if older.exists():
+                older.replace(newer)
+        path.replace(path.with_suffix(path.suffix + ".1"))
+    except Exception:
+        pass
+
+
+def write_log(message: str) -> None:
+    """带时间戳写日志文件。失败不影响主流程。"""
+    if _log_path is None:
+        return
+    try:
+        _rotate_log(_log_path)
+        stamp = time.strftime("%Y-%m-%d %H:%M:%S")
+        _log_path.parent.mkdir(parents=True, exist_ok=True)
+        with open(_log_path, "a", encoding="utf-8") as handle:
+            handle.write(f"[{stamp}] {sanitize_token(message)}\n")
+    except Exception:
+        pass
+
+
 def log(message: str, *, verbose: bool = True) -> None:
     if verbose:
         print(message, flush=True)
+        write_log(message)
 
 
 def curl_bytes(
@@ -231,6 +266,9 @@ def magnet_from_torrent(raw: bytes) -> tuple[str, str]:
 
 def extract_episode(title: str) -> int | None:
     patterns = [
+        # S03E04 式编号：老代码完全识别不了，返回 None 会导致无法归档。
+        # 注意必须放在 "- 04" 之前，否则 "S03E04" 里的 03 可能被误取。
+        r"(?i)(?<![a-z])s\d{1,2}e(\d{1,4})(?:v\d+)?",
         r"\s[-–—]\s*(\d{1,4})(?:v\d+)?\s*[\[\(]",
         r"\s[-–—]\s*(\d{1,4})(?:v\d+)?\s*$",
         r"第\s*(\d{1,4})\s*(?:话|話|集)",
@@ -278,9 +316,16 @@ def series_title(title: str) -> str:
     if not candidates:
         return re.sub(r"\s+", " ", outside).strip() or title.strip()
     selected = max(candidates, key=lambda part: (chinese_density(part), len(part)))
-    if chinese_density(selected) > 0:
-        selected = re.sub(r"^[A-Za-z0-9 ._-]+", "", selected).strip()
-    return selected or title.strip()
+    selected = re.sub(r"^(?:TV|Web|BD|OVA|OAD)\s+", "", selected, flags=re.IGNORECASE)
+    # 剥掉番名前面的英文原名（如 "GRAND BLUE 碧蓝之海" → "碧蓝之海"），
+    # 但【只剥以空格分隔的完整英文词】，不能碰番名自带的数字。
+    # 区分依据是"有没有空格"：
+    #   "GRAND BLUE 碧蓝之海" 有空格 → 剥；得到 "碧蓝之海"（这是想要的）
+    #   "2.5次元的诱惑"       无空格 → 保留；曾因无脑剥离变成 "次元的诱惑"
+    #   "3年Z班"              无空格 → 保留；曾是 "年Z班"
+    #   "86"                  无空格 → 保留
+    selected = re.sub(r"^[A-Za-z0-9._-]+(?:\s+[A-Za-z0-9._-]+)*\s+(?=[\u4e00-\u9fff])", "", selected)
+    return selected.strip() or title.strip()
 
 
 def season_number(text: str) -> int | None:
@@ -377,6 +422,26 @@ def episode_file(folder: Path, episode: int | None) -> Path | None:
         if pattern.search(stem):
             return path
     return None
+
+
+def episode_downloading(folder: Path, filename: str) -> bool:
+    """这一集是不是正在下载（存在 .part 文件）。
+
+    为什么要单独判断：Gopeed 下载中会生成 `<文件名>.part`。
+    老逻辑只看 VIDEO_EXTENSIONS，.part 不在其中，于是"正在下的这集"
+    每轮都被判成"没有这集"，可能重复建任务。
+    判定用文件名前缀匹配，因为 .part 的完整名是「文件名 + .part」。
+    """
+    if not folder.is_dir():
+        return False
+    target = filename.strip()
+    if not target:
+        return False
+    return any(
+        path.name == target + ledger_mod.PARTIAL_SUFFIX
+        for path in folder.rglob("*" + ledger_mod.PARTIAL_SUFFIX)
+        if path.is_file()
+    )
 
 
 def item_hash(item: dict[str, str]) -> str | None:
@@ -523,6 +588,46 @@ def record_done_entry(
     prepend_record(record_path, lines, backup_path)
 
 
+def make_ledger_hook(book: dict[str, Any], root: Path):
+    """构造"下载完成时回填账本"的回调。
+
+    为什么必须回填真实文件名：账本判断"文件还在不在"靠的就是这个名字。
+    任务创建时只知道 RSS 标题，真实落盘名可能与标题完全不同
+    （例如 RSS 的「第 57 集」落地叫 S03E09），必须从 Gopeed 拿。
+    """
+
+    def hook(entry: dict[str, Any], task: dict[str, Any]) -> None:
+        task_name = str(task.get("name") or "")
+        if not task_name:
+            return
+        meta = task.get("meta") or {}
+        url = ((meta.get("req") or {}).get("url") or "")
+        infohash = ledger_mod.infohash_from_magnet(url)
+        if not infohash:
+            # 老任务可能是 .torrent 直链，没有指纹；按标题里的 key 兜底
+            keys = entry.get("keys") or []
+            infohash = next((k for k in keys if re.fullmatch(r"[0-9a-fA-F]{40}", k or "")), "")
+        if not infohash:
+            return
+        existing = ledger_mod.lookup(book, infohash) or {}
+        folder = Path(entry["target"]).name
+        ledger_mod.record_download(
+            book,
+            infohash=infohash,
+            series=entry.get("series") or existing.get("series") or folder,
+            folder=folder,
+            filename=task_name,
+            episode=entry.get("episode"),
+            title=entry.get("title") or existing.get("title") or "",
+            task_id=str(task.get("id") or ""),
+            needs_review=existing.get("needs_review", False),
+        )
+        ledger_mod.set_series_folder(book, entry.get("series") or folder, folder)
+        log(f"LEDGER recorded {infohash[:12]}… -> {task_name[:50]}", verbose=True)
+
+    return hook
+
+
 def check_pending_downloads(
     client: "GopeedClient",
     pending_path: Path,
@@ -532,6 +637,7 @@ def check_pending_downloads(
     max_attempts: int = 3,
     verbose: bool = False,
     backup_path: Path | None = None,
+    ledger_hook: Any = None,
 ) -> None:
     pending = load_pending(pending_path)
     if not pending:
@@ -555,6 +661,13 @@ def check_pending_downloads(
                 log(f"ERROR record write failed for {entry['title']!r}: {exc}", verbose=True)
                 notify(f"番剧更新记录写入失败，下轮自动重试：{entry['title']}")
                 continue
+            # 下载完成才知道真实落盘名。回填账本后，"文件还在不在"
+            # 才有判断依据——这是账本能自愈的前提。
+            if ledger_hook is not None:
+                try:
+                    ledger_hook(entry, index.get(task_id) or {})
+                except Exception as exc:
+                    log(f"WARN ledger hook failed for {entry['title']!r}: {exc}", verbose=True)
             del pending[task_id]
             log(f"RECORDED download of {entry['title']!r} into {record_path.name}", verbose=verbose)
             ep = entry.get("episode")
@@ -675,6 +788,14 @@ class GopeedClient:
         return self.call("POST", "/api/v1/tasks", payload, timeout=60)
 
     def task_hashes(self) -> set[str]:
+        """Gopeed 里【未完成】任务的指纹。
+
+        为什么只算未完成：已完成的任务代表"下过了"，但文件可能被用户删掉
+        或移走。老版本把 done 任务也算进来，导致删掉文件后永远下不回来
+        （实测 Gopeed 里 125 个 done 任务的哈希一直占着去重名单）。
+        现在"下过没有"交给账本按真实文件判断，任务哈希只负责
+        "是不是正在下/排队中"，避免重复建任务。
+        """
         try:
             tasks = self.call("GET", "/api/v1/tasks")
         except Exception:
@@ -692,7 +813,10 @@ class GopeedClient:
                 for match in re.findall(r"btih:([0-9a-fA-F]{40})", value, flags=re.IGNORECASE):
                     hashes.add(match.lower())
 
-        walk(tasks)
+        for task in tasks if isinstance(tasks, list) else tasks.get("tasks", []):
+            if isinstance(task, dict) and task.get("status") == "done":
+                continue
+            walk(task)
         return hashes
 
 
@@ -871,6 +995,7 @@ def wait_for_records(
     max_attempts: int = 3,
     verbose: bool = False,
     state_path: Path | None = None,
+    ledger_hook: Any = None,
 ) -> bool:
     """任务创建后在同一进程内盯梢：每 poll_interval 秒检查一次，
     全部下载完成并写入记录后返回 True；超时交给下一轮巡检兜底。
@@ -887,6 +1012,7 @@ def wait_for_records(
                 max_attempts=max_attempts,
                 verbose=verbose,
                 backup_path=backup_path,
+                ledger_hook=ledger_hook,
             )
         except Exception as exc:
             log(f"ERROR pending check failed (will retry): {exc}", verbose=True)
@@ -987,6 +1113,8 @@ def run_once(
 ) -> int:
     rss_url = config["rss_url"]
     root = Path(os.path.expanduser(config["anime_root"]))
+    configure_log(Path(os.path.expanduser(str(
+        config.get("log_path", Path.home() / "Library/Logs/mikan-gopeed.log")))))
     aliases = {str(key): list(value) for key, value in config.get("aliases", {}).items()}
     configure_push(config)
     state_path = Path(os.path.expanduser(
@@ -1000,6 +1128,19 @@ def run_once(
         config.get("record_backup_path", Path(__file__).with_name("record-backup.md"))))
     pending_path = Path(os.path.expanduser(
         config.get("pending_path", Path(__file__).with_name("record-pending.json"))))
+
+    # ── 指纹账本（默认关闭，跑稳后再打开） ───────────────────────
+    # use_ledger=false 时完全走原来的逻辑，行为与 v1.3.3 一致。
+    # 这样出问题能立刻切回旧逻辑对比，不用回退代码。
+    use_ledger = bool(config.get("use_ledger", False))
+    ledger_path = Path(os.path.expanduser(str(
+        config.get("ledger_path", Path(__file__).with_name("ledger.json")))))
+    book = ledger_mod.load_ledger(ledger_path) if use_ledger else ledger_mod.empty_ledger()
+    ledger_dirty = False
+    if use_ledger:
+        log(f"ledger loaded: {len(book['downloads'])} downloads, "
+            f"{len(book['series'])} series", verbose=verbose)
+
     state = load_state(state_path)
     completed_name = config.get("completed_dir_name", "已完結")
     # 护栏：根目录不存在说明番剧库可能被移动/删除。此时绝不能自动重建目录树，
@@ -1050,7 +1191,19 @@ def run_once(
 
     outcomes: list[dict[str, Any]] = []
 
-    def note(item: dict[str, str], status: str, detail: str = "", target: Path | None = None) -> None:
+    def note(
+        item: dict[str, str],
+        status: str,
+        detail: str = "",
+        target: Path | None = None,
+        reason: str = "",
+    ) -> None:
+        """记录一条条目的去向。reason 是结构化的"为什么"，供面板筛选。
+
+        为什么要 reason：老版本面板只说"已标记处理过"，
+        看不出到底是账本命中、文件名命中还是护栏拦住。
+        真实事故里用户只能翻日志才知道第 8 集为什么没下。
+        """
         outcomes.append({
             "title": item.get("title", ""),
             "guid": item.get("guid", ""),
@@ -1058,13 +1211,14 @@ def run_once(
             "episode": extract_episode(item.get("title", "")),
             "status": status,
             "detail": detail,
+            "reason": reason,
             "target": str(target) if target else "",
         })
 
     for item in items:
         if root_missing:
             summary["skipped"] += 1
-            note(item, "failed", "番剧根目录不存在")
+            note(item, "failed", "番剧根目录不存在", reason="root_missing")
             continue
         title = item["title"]
         episode = extract_episode(title)
@@ -1084,41 +1238,96 @@ def run_once(
             )
             if not dry_run:
                 notify(f"番剧目录匹配歧义，未下载：{title}")
-            note(item, "ambiguous", f"候选目录接近：{matched_name}")
+            note(item, "ambiguous", f"候选目录接近：{matched_name}", reason="match_ambiguous")
             continue
         if status == "new":
             known = state.get("series_folders", {}).get(normalize_text(series_title(title)))
-            if known and not dry_run:
-                # 这个系列之前下载到过别的目录：多半是目录被改名/移动了。
-                # 宁可停下让人确认，也不能自动建一个新文件夹把库裂成两半。
+            # 护栏的本意是「目录被改名/移动时别把库裂成两半」。
+            # 但如果原目录本身已经不存在了（被删掉或整季移走），
+            # 继续拦着就变成永久停更——真实事故：某番触发 557 次同样的警告。
+            # 所以只有「原目录仍在、只是名字对不上」才拦；原目录不在就放行重建。
+            known_exists = bool(known) and (root / known).is_dir()
+            if known and known_exists and not dry_run:
                 summary["errors"] += 1
                 log(
                     f"GUARD {title!r}: series previously downloaded to {known!r}, "
-                    f"which no longer matches; refusing to auto-create a new folder",
+                    f"which still exists but no longer matches; refusing to auto-create a new folder",
                     verbose=True,
                 )
                 notify(f"番剧目录可能被改名或移动（原：{known}），本轮未下载：{series_title(title)}")
-                note(item, "guard", f"原目录：{known}")
+                note(item, "guard", f"原目录：{known}", reason="guard")
                 continue
+            if known and not known_exists:
+                log(
+                    f"GUARD released: previous folder {known!r} no longer exists; "
+                    f"recreating for {series_title(title)!r}",
+                    verbose=True,
+                )
             target_name, score = new_folder_name(title), 0.0
         else:
             target_name, score = matched_name, match_score
         target = root / target_name
+        # ── 指纹判重（use_ledger 开启时优先） ────────────────────
+        # 为什么指纹优先：RSS 链接里的 40 位就是种子指纹，字幕组改番名
+        # 改繁体都不影响。用集数匹配文件名一定会遇到「RSS 说第 57 集、
+        # 文件是 S03E09」这种编号体系不同的情况，导致永久漏下。
+        if use_ledger:
+            item_infohash = item_hash(item)
+            if item_infohash:
+                entry = ledger_mod.lookup(book, item_infohash)
+                if entry:
+                    still_there = ledger_mod.downloaded_file(entry, root)
+                    if still_there:
+                        summary["skipped"] += 1
+                        log(f"SKIP ledger hit: {title!r} -> {still_there}", verbose=verbose)
+                        note(item, "downloaded", str(still_there), reason="ledger_hit")
+                        continue
+                    # 记录在但文件没了：删记录，继续往下走 → 重新下载（自愈）
+                    del book["downloads"][item_infohash]
+                    ledger_dirty = True
+                    log(f"LEDGER file missing, will redownload: {title!r}", verbose=True)
+
         existing = episode_file(target, episode) if target.exists() else None
         # 先做零成本去重（本地文件 / 状态文件），稳态下不再对 Mikan 重复抓取
         if existing:
             summary["skipped"] += 1
             log(f"SKIP existing file: {title!r} -> {existing}", verbose=verbose)
-            note(item, "downloaded", str(existing))
+            note(item, "downloaded", str(existing), reason="file_exists")
             if not dry_run:
                 mark_seen(state, item, "existing-file")
                 state.setdefault("series_folders", {})[normalize_text(series_title(title))] = target_name
                 state.get("download_attempts", {}).pop(item_keys(item)[-1], None)
+                if use_ledger:
+                    # 手工放进来的文件也登记，这样下次能用指纹判断
+                    existing_hash = item_hash(item)
+                    if existing_hash:
+                        ledger_mod.record_download(
+                            book,
+                            infohash=existing_hash,
+                            series=series_title(title),
+                            folder=target_name,
+                            filename=existing.name,
+                            episode=episode,
+                            title=title,
+                        )
+                        ledger_dirty = True
             continue
+        # 正在下载的集不要重复创建任务（.part 文件存在即视为进行中）
+        if target.exists():
+            expected_name = ""
+            if use_ledger:
+                entry_now = ledger_mod.lookup(book, item_hash(item) or "")
+                expected_name = (entry_now or {}).get("filename", "")
+            if expected_name and episode_downloading(target, expected_name):
+                summary["skipped"] += 1
+                log(f"SKIP downloading (.part exists): {title!r}", verbose=verbose)
+                note(item, "downloading", "正在下载中", reason="partial_exists")
+                continue
+
         if is_seen(state, item):
             summary["skipped"] += 1
             log(f"SKIP local state: {title!r} -> {target_name!r}", verbose=verbose)
-            note(item, "seen", "已标记处理过（若实际未下载请点立即下载）")
+            note(item, "seen", "已标记处理过（若实际未下载请点立即下载）", reason="state_seen")
             continue
 
         try:
@@ -1127,7 +1336,7 @@ def run_once(
             summary["errors"] += 1
             log(f"ERROR {title}: {exc}", verbose=True)
             notify(f"番剧源解析失败：{title}")
-            note(item, "failed", f"源解析失败：{exc}")
+            note(item, "failed", f"源解析失败：{exc}", reason="source_error")
             continue
 
         log(
@@ -1139,7 +1348,7 @@ def run_once(
         if infohash and infohash in gopeed_hashes:
             summary["skipped"] += 1
             log("SKIP Gopeed task hash", verbose=verbose)
-            note(item, "seen", "Gopeed 已有同哈希任务")
+            note(item, "seen", "Gopeed 已有同哈希任务", reason="task_hash")
             if not dry_run:
                 mark_seen(state, item, "gopeed-task")
             continue
@@ -1147,26 +1356,44 @@ def run_once(
         if dry_run:
             summary["would_create"] += 1
             log(f"DRY-RUN would create task in {target}", verbose=True)
-            note(item, "pending", "dry-run 不创建任务", target)
+            note(item, "pending", "dry-run 不创建任务", target, reason="dry_run")
             continue
 
         if not api_available:
             summary["errors"] += 1
             log(f"ERROR cannot create task; Gopeed API is unavailable: {title}", verbose=True)
             notify(f"Gopeed API 不可用，未下载：{title}")
-            note(item, "failed", "Gopeed API 不可用", target)
+            note(item, "failed", "Gopeed API 不可用", target, reason="gopeed_down")
             continue
 
         try:
-            create_task_for(item, target, episode, client, state, state_path, pending_path, source=source)
+            created_task_id = create_task_for(
+                item, target, episode, client, state, state_path, pending_path, source=source)
             summary["created"] += 1
             log(f"CREATED Gopeed task for {title!r} -> {target}", verbose=True)
-            note(item, "downloading", "", target)
+            note(item, "downloading", "已创建任务", target, reason="created")
+            if use_ledger and infohash:
+                # 任务一创建就登记指纹，避免同轮或下轮再次判断时重复创建。
+                # filename 先留空：真正落盘名要等下载完成才知道，
+                # 完成时由 check_pending_downloads 补上。
+                ledger_mod.record_download(
+                    book,
+                    infohash=infohash,
+                    series=series_title(title),
+                    folder=target_name,
+                    filename="",
+                    episode=episode,
+                    title=title,
+                    task_id=str(created_task_id),
+                    needs_review=episode is None,
+                )
+                ledger_mod.set_series_folder(book, series_title(title), target_name)
+                ledger_dirty = True
         except Exception as exc:
             summary["errors"] += 1
             log(f"ERROR Gopeed task creation failed for {title!r}: {exc}", verbose=True)
             notify(f"Gopeed 任务创建失败：{title}")
-            note(item, "failed", f"创建失败：{exc}", target)
+            note(item, "failed", f"创建失败：{exc}", target, reason="create_error")
 
     # 记录本轮每条条目的去向，供面板展示（固定路径，无请求可控输入）
     try:
@@ -1195,6 +1422,7 @@ def run_once(
                     max_attempts=max(1, int(config.get("max_task_attempts", 3))),
                     verbose=verbose,
                     backup_path=backup_path,
+                    ledger_hook=make_ledger_hook(book, root) if use_ledger else None,
                 )
                 wait_for_records(
                     client,
@@ -1206,12 +1434,19 @@ def run_once(
                     max_attempts=max(1, int(config.get("max_task_attempts", 3))),
                     verbose=verbose,
                     state_path=state_path,
+                    ledger_hook=make_ledger_hook(book, root) if use_ledger else None,
                 )
             except Exception as exc:
                 log(f"ERROR pending check failed (will retry next cycle): {exc}", verbose=True)
                 notify(f"下载记录更新失败（下轮自动重试）：{exc}")
         # check_pending 会改 state（失败重试/放弃），必须在它之后再持久化
         save_state(state_path, state)
+    if use_ledger and ledger_dirty:
+        try:
+            ledger_mod.save_ledger(ledger_path, book)
+        except Exception as exc:
+            log(f"ERROR ledger save failed: {exc}", verbose=True)
+            notify(f"下载账本写入失败（不影响下载）：{exc}")
     flush_notifications()
     log(f"SUMMARY {json.dumps(summary, ensure_ascii=False)}", verbose=True)
     if rss_error:

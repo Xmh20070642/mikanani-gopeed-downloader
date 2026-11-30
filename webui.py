@@ -549,6 +549,24 @@ const STATUS_TEXT = {
   seen: "已见过", ambiguous: "匹配歧义", guard: "目录守卫", failed: "失败",
 };
 
+// 为什么没下载。老面板只显示"已标记处理过"，看不出具体原因，
+// 排查时只能翻 13MB 的日志。这里把原因直接摆出来。
+const REASON_TEXT = {
+  ledger_hit: "账本记录：指纹已下过且文件还在",
+  file_exists: "目录里已有这一集的文件",
+  partial_exists: "正在下载中（存在 .part 文件）",
+  state_seen: "旧状态文件标记过（账本关闭时使用）",
+  task_hash: "Gopeed 里有同指纹的未完成任务",
+  match_ambiguous: "匹配到多个相近目录，不做猜测",
+  guard: "原目录仍在但名字对不上，需人工确认",
+  root_missing: "番剧根目录不存在",
+  source_error: "磁力/种子解析失败",
+  gopeed_down: "Gopeed 未运行",
+  create_error: "创建下载任务失败",
+  dry_run: "试运行，未真正下载",
+  created: "已创建下载任务",
+};
+
 async function loadScan() {
   try {
     const d = await api("/api/scan");
@@ -563,7 +581,9 @@ async function loadScan() {
       const name = (it.episode != null ? it.series + " 第 " + it.episode + " 集" : it.series) || it.title;
       return '<div class="row" title="' + esc(it.title) + '">' +
         '<div class="rowmain"><div class="rowtitle">' + esc(name) +
-        ' <span class="rowstatus">· ' + esc(label) + (it.detail ? '（' + esc(it.detail) + '）' : '') + '</span></div></div>' +
+        ' <span class="rowstatus">· ' + esc(label) +
+        (it.reason && REASON_TEXT[it.reason] ? '（' + esc(REASON_TEXT[it.reason]) + '）' : '') +
+        (it.detail ? '（' + esc(it.detail) + '）' : '') + '</span></div></div>' +
         (downloadable
           ? '<button class="button sm" onclick="downloadItem(' + idx + ')">下载</button>'
           : (it.status === "downloading" ? '<span class="rowstatus">进行中…</span>' : '')) +

@@ -28,5 +28,8 @@
   "push": {
     "enabled": true,
     "imessage_target": "<你的 Apple ID 邮箱或手机号>"
-  }
+  },
+  "use_ledger": false,
+  "ledger_path": "~/Library/Application Support/mikan-gopeed/ledger.json",
+  "log_path": "~/Library/Logs/mikan-gopeed.log"
 }
