@@ -21,7 +21,7 @@ from typing import Any, Iterable
 
 
 VIDEO_EXTENSIONS = {".mp4", ".mkv", ".avi", ".mov", ".ts", ".m2ts", ".webm"}
-__version__ = "1.3.2"
+__version__ = "1.3.3"
 USER_AGENT = f"mikan-gopeed/{__version__}"
 
 TRADITIONAL_MAP = str.maketrans(
@@ -359,9 +359,17 @@ def new_folder_name(title: str) -> str:
 def episode_file(folder: Path, episode: int | None) -> Path | None:
     if episode is None:
         return None
-    # 只在去扩展名的文件名主体里匹配，且集数不能紧贴字母数字（S03 里的 03 不是第 3 集）；
-    # 例外：E01 / E4 这类命名中的集数紧贴 E 仍算命中
-    pattern = re.compile(rf"(?:(?<![0-9A-Za-z])|(?<=[Ee]))0*{episode}(?!\d)")
+    # 只认独立集数（在去扩展名的文件名主体里匹配）：
+    # - 紧贴字母数字的不算：8bit 的 8、10bit 的 10、S03 的 03、1080P 的 10
+    # - 小数不算：AAC 2.0 / DDP 5.1 音轨、H.264 编码
+    # - 日期点段不算：[2026.08.05]
+    # - 季标记不算：Season 2、第2季、8月
+    # 算命中的特例：E01 / S03E04 紧贴 E 的集数；05v2 视为第 5 集；08END 视为第 8 集
+    pattern = re.compile(
+        rf"(?:(?<![0-9A-Za-z.])(?<!season )|(?<=[Ee]))"
+        rf"0*{episode}(?:v\d+|end)?(?![0-9A-Za-z])(?!\.\d)(?![季月])",
+        re.IGNORECASE,
+    )
     for path in folder.rglob("*"):
         if not path.is_file() or path.suffix.lower() not in VIDEO_EXTENSIONS:
             continue

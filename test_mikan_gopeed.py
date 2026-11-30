@@ -101,6 +101,52 @@ class MikanGopeedTests(unittest.TestCase):
             self.assertIsNotNone(service.episode_file(folder, 12))
             self.assertIsNone(service.episode_file(folder, 1))
 
+    def test_episode_file_technical_spec_trap(self):
+        # 回归（用户实报）：编码/音轨/季/日期里的数字不能当集数——
+        # "AVC-8bit" 的 8 曾让"第 8 集"被误判已下载，指向一个 - 05 的文件
+        with tempfile.TemporaryDirectory() as directory:
+            base = Path(directory)
+
+            f1 = base / "a"
+            f1.mkdir()
+            (f1 / "[Tsukigakirei] Ao no Hako Season 2 - 05 [WebRip 1080P AVC-8bit AAC][CHT&JPN].mp4").write_bytes(b"x")
+            self.assertIsNone(service.episode_file(f1, 8))   # 8bit 的 8 不是第 8 集
+            self.assertIsNone(service.episode_file(f1, 2))   # Season 2 不是第 2 集
+            self.assertIsNotNone(service.episode_file(f1, 5))
+
+            f2 = base / "b"
+            f2.mkdir()
+            (f2 / "[G] Show - 12 [1080P][AVC-10bit][AAC 2.0][DDP 5.1].mkv").write_bytes(b"x")
+            self.assertIsNotNone(service.episode_file(f2, 12))
+            self.assertIsNone(service.episode_file(f2, 10))  # 10bit
+            self.assertIsNone(service.episode_file(f2, 2))   # AAC 2.0
+            self.assertIsNone(service.episode_file(f2, 5))   # DDP 5.1
+
+            f3 = base / "c"
+            f3.mkdir()
+            (f3 / "The.Apothecary.Diaries.S03E04.The.Last.Volume.1080p.NF.WEB-DL.AAC2.0.H.264-VARYG.mkv").write_bytes(b"x")
+            self.assertIsNotNone(service.episode_file(f3, 4))  # E04 算第 4 集
+            self.assertIsNone(service.episode_file(f3, 3))     # S03 不是第 3 集
+            self.assertIsNone(service.episode_file(f3, 264))   # H.264 不是第 264 集
+
+            f4 = base / "d"
+            f4.mkdir()
+            (f4 / "Show S2 [2026.08.05] - 08END.mkv").write_bytes(b"x")
+            self.assertIsNotNone(service.episode_file(f4, 8))  # 08END 算第 8 集
+            self.assertIsNone(service.episode_file(f4, 26))    # 日期 2026 不算
+            self.assertIsNone(service.episode_file(f4, 5))     # 日期 .05 不算
+
+            f5 = base / "e"
+            f5.mkdir()
+            (f5 / "药屋少女的呢喃 第2季 第8话.mkv").write_bytes(b"x")
+            self.assertIsNotNone(service.episode_file(f5, 8))  # 第8话 算
+            self.assertIsNone(service.episode_file(f5, 2))     # 第2季 不算
+
+            f6 = base / "f"
+            f6.mkdir()
+            (f6 / "Show - 05v2 [1080P].mkv").write_bytes(b"x")
+            self.assertIsNotNone(service.episode_file(f6, 5))  # 05v2 算第 5 集
+
     def test_magnet_extraction(self):
         links = service.extract_magnet_links(
             'href="magnet:?xt=urn:btih:2de54d12635409e08e1296704bc4f133bbd86723&amp;tr=https%3A%2F%2Fexample.test"'
