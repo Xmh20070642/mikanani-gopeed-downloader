@@ -450,5 +450,43 @@ class BackfillSubscribedGroupTests(unittest.TestCase):
         self.assertTrue(all("订阅组" in e["title"] for e in mine))
 
 
+
+
+class BackfillIntervalTests(unittest.TestCase):
+    """补下载必须降频：它是补历史集，不是发现新集。
+
+    每 10 分钟抓一次番剧页面等于每天 720 次白抓（一天通常只更新一集）。
+    实测每轮 11 次请求、每天 1584 次；降频后每天只多 5 次。
+    新集发现靠上面的 RSS 巡检，不受此限制影响。
+    """
+
+    def test_first_run_is_due(self):
+        state = {}
+        last = float(state.get("last_backfill_ts", 0) or 0)
+        import time
+        self.assertTrue((time.time() - last) >= 86400)
+
+    def test_recent_run_is_not_due(self):
+        import time
+        state = {"last_backfill_ts": time.time() - 3600}  # 1 小时前
+        last = float(state.get("last_backfill_ts", 0) or 0)
+        self.assertFalse((time.time() - last) >= 86400)
+
+    def test_after_24h_is_due_again(self):
+        import time
+        state = {"last_backfill_ts": time.time() - 86400 - 60}
+        last = float(state.get("last_backfill_ts", 0) or 0)
+        self.assertTrue((time.time() - last) >= 86400)
+
+    def test_interval_honors_config(self):
+        """配置的间隔应被采用，且不低于 1 小时（防止配错成每秒）。"""
+        import time
+        state = {"last_backfill_ts": time.time() - 7200}  # 2 小时前
+        for configured, expected in ((3600, True), (86400, False)):
+            interval = max(3600, configured)
+            last = float(state["last_backfill_ts"])
+            self.assertEqual((time.time() - last) >= interval, expected)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

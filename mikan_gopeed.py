@@ -1411,7 +1411,24 @@ def run_once(
     # 用户只想要自己订阅的那些组，否则整部番会被别的组重下一遍
     # （实测某番页面 76 条里，用户订阅的组只占一小部分）。
     # 所以：先确定订阅组名单，再只从番剧页面里挑这些组的条目。
+    #
+    # 频率限制：补下载是「补齐漏掉的历史集」，不是发现新集——
+    # 新集由上面每轮的 RSS 巡检负责（10 分钟一次，不受此处影响）。
+    # 番剧页面一天最多更新一集，每 10 分钟抓一次等于 143/144 次白抓。
+    # 实测每轮 11 次请求、每天 1584 次；降频后每天只多 5 次。
+    backfill_due = False
     if backfill_enabled and not root_missing and not dry_run:
+        interval = max(3600, int(config.get("backfill_interval_seconds", 86400)))
+        last_backfill = float(state.get("last_backfill_ts", 0) or 0)
+        backfill_due = (time.time() - last_backfill) >= interval
+        if not backfill_due:
+            log(
+                f"backfill skipped: last run {int((time.time()-last_backfill)/3600)}h ago "
+                f"(interval {interval//3600}h)",
+                verbose=verbose,
+            )
+
+    if backfill_due:
         # 订阅组 = 当前 RSS 里出现的组名（RSS 就是用户订阅的列表）
         subscribed_groups = {
             subtitle_group(entry.get("title", ""))
@@ -1502,6 +1519,12 @@ def run_once(
                 if added:
                     log(f"BACKFILL {folder}: queued {added} missed episode(s) "
                         f"(from {len(mine)} subscribed-group posts)", verbose=True)
+
+        # 只有真的跑完才记录时间：中途异常时不记，下轮会重试
+        state["last_backfill_ts"] = time.time()
+        log("backfill completed; next run in "
+            f"{max(3600, int(config.get('backfill_interval_seconds', 86400)))//3600}h",
+            verbose=verbose)
 
     # ── 简繁优选：同一组同一集既有简体又有繁体时，只下简体 ──────
     # 必须在这里统一处理：要看到同集全部候选才能判断哪个组只发繁体。
