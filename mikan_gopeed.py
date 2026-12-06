@@ -23,7 +23,7 @@ import ledger as ledger_mod
 
 
 VIDEO_EXTENSIONS = {".mp4", ".mkv", ".avi", ".mov", ".ts", ".m2ts", ".webm"}
-__version__ = "2.0.0"
+__version__ = "2.0.1"
 USER_AGENT = f"mikan-gopeed/{__version__}"
 
 def _build_traditional_map() -> dict[int, str]:
@@ -917,6 +917,8 @@ def flush_notifications() -> None:
 
 _push_enabled = False
 _push_target = ""
+_pushed_recently: dict[str, float] = {}
+PUSH_DEDUPE_SECONDS = 300
 
 
 def configure_push(config: dict[str, Any]) -> None:
@@ -929,25 +931,66 @@ def configure_push(config: dict[str, Any]) -> None:
 
 def push_imessage(message: str) -> bool:
     """通过 macOS Messages 给自己发 iMessage（iPhone 弹系统通知）。
-    走 osascript 调本地 Messages.app，服务端不发起任何 URL 请求。"""
+    走 osascript 调本地 Messages.app，服务端不发起任何 URL 请求。
+
+    为什么必须显式指定 iMessage service：
+    老写法 `send ... to buddy "<地址>"` 让 Messages 自己去挑服务。
+    当目标地址（Apple ID 邮箱）能通过多个途径到达时（iMessage 账号 +
+    同一 Apple ID 绑定的其它地址），Messages 会为每个匹配各发一次，
+    于是同一条通知在手机上出现多条。显式取 service type = iMessage
+    再找对应 buddy，只发一次。
+
+    为什么加去重：wait_for_records 盯梢期间会释放运行锁，
+    另一轮巡检可能同时看到同一个"下载完成"并各自推送。用
+    message 文本做 5 分钟窗口的去重键，避免这种情况重复弹通知。
+
+    为什么加日志：老版本推送完全不写日志，出现"收到几条"的问题时
+    无法判断是代码发了多次、还是 Messages 转发成了多条。
+    """
     if not _push_enabled or not _push_target:
         return False
+
+    # 5 分钟内同一条内容不重复推送（跨进程靠时间戳文件无法共享，
+    # 这里只防同一进程内的重复；跨进程由 pending 的删除顺序保证）
+    now = time.time()
+    last = _pushed_recently.get(message)
+    if last is not None and (now - last) < PUSH_DEDUPE_SECONDS:
+        log(f"PUSH skipped (duplicate within {PUSH_DEDUPE_SECONDS}s): {message[:50]}", verbose=True)
+        return True
+    _pushed_recently[message] = now
+    # 清理过期键，避免长期运行后无限增长
+    for key in [k for k, ts in _pushed_recently.items() if now - ts > PUSH_DEDUPE_SECONDS]:
+        _pushed_recently.pop(key, None)
+
     esc = lambda s: str(s).replace("\\", "\\\\").replace('"', '\\"')
     script = (
-        'tell application "Messages" to send "'
-        + esc(message)
-        + '" to buddy "'
+        'tell application "Messages"\n'
+        '  set targetService to 1st service whose service type = iMessage\n'
+        '  set targetBuddy to buddy "'
         + esc(_push_target)
-        + '"'
+        + '" of targetService\n'
+        '  send "'
+        + esc(message)
+        + '" to targetBuddy\n'
+        'end tell'
     )
     try:
-        subprocess.run(
+        result = subprocess.run(
             ["osascript", "-e", script],
             check=False, timeout=30,
-            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE,
         )
-        return True
-    except Exception:
+        ok = result.returncode == 0
+        log(
+            f"PUSH {'ok' if ok else 'FAILED'} rc={result.returncode}: {message[:60]}",
+            verbose=True,
+        )
+        if not ok:
+            detail = result.stderr.decode("utf-8", "replace").strip()[:200]
+            log(f"PUSH error detail: {detail}", verbose=True)
+        return ok
+    except Exception as exc:
+        log(f"PUSH exception: {exc}", verbose=True)
         return False
 
 

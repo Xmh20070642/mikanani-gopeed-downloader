@@ -488,5 +488,71 @@ class BackfillIntervalTests(unittest.TestCase):
             self.assertEqual((time.time() - last) >= interval, expected)
 
 
+
+
+class PushDedupeTests(unittest.TestCase):
+    """推送去重：同一条内容 5 分钟内只真发一次。
+
+    真实问题：用户收到同一条下载通知 3 次。日志显示代码只调用了一次推送，
+    说明多出来的来自 Messages 层（send to buddy 在多服务场景下会各发一份）。
+    修复分两层：显式指定 iMessage service，加进程内去重兜底。
+    """
+
+    def setUp(self):
+        import mikan_gopeed
+        self.mod = mikan_gopeed
+        self.mod._pushed_recently.clear()
+        self.sent = []
+        # 替换真实发送，只记录
+        self.mod._push_enabled = True
+        self.mod._push_target = "test@example.com"
+        self._orig_run = self.mod.subprocess.run
+
+        class FakeResult:
+            returncode = 0
+            stdout = b""
+            stderr = b""
+
+        def fake_run(*args, **kwargs):
+            self.sent.append(args[0])
+            return FakeResult()
+
+        self.mod.subprocess.run = fake_run
+
+    def tearDown(self):
+        self.mod.subprocess.run = self._orig_run
+
+    def test_same_message_sent_once(self):
+        for _ in range(3):
+            self.mod.push_imessage("✅ 某番 第 1 集 下载完成")
+        self.assertEqual(len(self.sent), 1, "同一内容 5 分钟内应只发送一次")
+
+    def test_different_messages_both_sent(self):
+        self.mod.push_imessage("✅ 某番 第 1 集 下载完成")
+        self.mod.push_imessage("✅ 某番 第 2 集 下载完成")
+        self.assertEqual(len(self.sent), 2, "不同集数应各自发送")
+
+    def test_dedupe_expires(self):
+        self.mod.push_imessage("✅ 某番 第 1 集 下载完成")
+        # 手动把时间戳改成过期
+        for key in self.mod._pushed_recently:
+            self.mod._pushed_recently[key] -= self.mod.PUSH_DEDUPE_SECONDS + 1
+        self.mod.push_imessage("✅ 某番 第 1 集 下载完成")
+        self.assertEqual(len(self.sent), 2, "超过去重窗口后应重新发送")
+
+    def test_script_uses_explicit_imessage_service(self):
+        """脚本必须显式指定 iMessage 服务，否则 Messages 会按多服务各发一份。"""
+        self.mod.push_imessage("✅ 某番 第 3 集 下载完成")
+        self.assertTrue(self.sent, "应该有调用")
+        script = self.sent[0][2]  # ["osascript", "-e", script]
+        self.assertIn("service type = iMessage", script)
+        self.assertIn("of targetService", script)
+
+    def test_disabled_push_sends_nothing(self):
+        self.mod._push_enabled = False
+        self.mod.push_imessage("✅ 某番 第 4 集 下载完成")
+        self.assertEqual(len(self.sent), 0)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
